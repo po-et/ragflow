@@ -1,0 +1,85 @@
+name: Verify stored Agent Message attachment
+on:
+  push:
+    branches: [verify/agent-xlsx-columns-fixed]
+permissions:
+  contents: read
+jobs:
+  attachment:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Invoke the Agent Message component and read its tenant-scoped attachment
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("internal/agent/component/message_export_test.go")
+          s = p.read_text()
+          old = r'| K | V |\n|---|---|\n| a | 1 |'
+          new = r'| Invoice | Note | Amount |\n|---|---|---|\n| INV-7 | | 125 |\n| INV-8 | paid | 250 |'
+          anchor = '// XLSX workbooks are ZIP archives and start with the PK magic.'
+          for needle in [old, anchor]:
+              assert s.count(needle) == 1, needle
+          s = s.replace(old,new).replace('import (','import (\n\t"os"',1)
+          s = s.replace(anchor, 'if err := os.WriteFile(os.Getenv("RUNNER_TEMP")+"/attachment.xlsx", blob, 0600); err != nil { t.Fatal(err) }\n\t' + anchor)
+          p.write_text(s)
+          PY
+          go test -mod=readonly -count=1 -run '^TestMessage_ExportAttachmentXlsx$' -v ./internal/agent/component
+          cat > "$RUNNER_TEMP/read_attachment.py" <<'PY'
+          """Inspect the workbook without importing the Go writer or Excelize."""
+          
+          import argparse
+          import json
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          from zipfile import ZipFile
+          
+          
+          def workbook_cells(path):
+              ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+              with ZipFile(path) as z:
+                  worksheets = [item for item in z.namelist() if item.startswith("xl/worksheets/sheet") and item.endswith(".xml")]
+                  assert len(worksheets) == 1, worksheets
+                  shared = []
+                  if "xl/sharedStrings.xml" in z.namelist():
+                      strings = ET.fromstring(z.read("xl/sharedStrings.xml"))
+                      for item in strings.findall("s:si", ns):
+                          shared.append("".join(t.text or "" for t in item.findall(".//s:t", ns)))
+                  cells = {}
+                  for c in ET.fromstring(z.read(worksheets[0])).findall(".//s:c", ns):
+                      text = c.findtext("s:v", default="", namespaces=ns)
+                      kind = c.get("t", "n")
+                      if kind == "s":
+                          text = shared[int(text)]
+                      if kind == "inlineStr":
+                          text = "".join(t.text or "" for t in c.findall(".//s:t", ns))
+                      cells[c.attrib["r"]] = [kind, text]
+                  return cells
+          
+          
+          if __name__ == "__main__":
+              cli = argparse.ArgumentParser()
+              cli.add_argument("xlsx", type=Path)
+              cli.add_argument("--expect", choices=["baseline", "fixed"], required=True)
+              args = cli.parse_args()
+              cells = workbook_cells(args.xlsx)
+              print(json.dumps(cells, ensure_ascii=False, indent=2))
+              for address, want in {"A1": "Invoice", "B1": "Note", "C1": "Amount", "A2": "INV-7", "A3": "INV-8", "B3": "paid"}.items():
+                  assert cells[address][1] == want, (address, cells.get(address), want)
+              assert cells["C3"] == ["n", "250"], cells.get("C3")
+              amount, blank = ("B2", "C2") if args.expect == "baseline" else ("C2", "B2")
+              assert cells[amount] == ["n", "125"], cells.get(amount)
+              assert cells.get(blank, ["", ""])[1] == "", cells.get(blank)
+          PY
+          python3 "$RUNNER_TEMP/read_attachment.py" "$RUNNER_TEMP/attachment.xlsx" --expect fixed
