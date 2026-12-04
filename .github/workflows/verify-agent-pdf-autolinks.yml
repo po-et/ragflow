@@ -1,0 +1,77 @@
+name: Verify visible Markdown autolinks in Agent exports
+on:
+  push:
+    branches: [verify/agent-pdf-autolinks-baseline, verify/agent-pdf-autolinks-fixed]
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            internal/agent/component/io
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check reader and font availability
+        run: |
+          if ! command -v pdftotext || ! command -v pdftoppm; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends poppler-utils
+          fi
+          test -r /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          go version
+          go list -mod=readonly -m github.com/yuin/goldmark github.com/signintech/gopdf
+      - name: Generate genuine PDF and Word files with both public writers
+        working-directory: internal/agent/component/io
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          cat > export_probe_test.go <<'GO'
+          package io
+          import ("os"; "testing")
+          func TestExportProbe(t *testing.T) {
+              const input = "# Case notes\n\nSource: <https://example.org/report>\n\nContact: <ops@example.org>\n\n[Control label](https://hidden.example.org/dest)\n\n| Reference | Address |\n| --- | --- |\n| Agency | <https://example.org/archive> |\n"
+              pdf, err := WritePDF(input, PDFOptions{}); if err != nil { t.Fatal(err) }
+              doc, err := WriteDOCX(input, DOCXOptions{}); if err != nil { t.Fatal(err) }
+              for name, data := range map[string][]byte{"report.pdf":pdf, "report.docx":doc} {
+                  if err := os.WriteFile(os.Getenv("RUNNER_TEMP")+"/"+name, data, 0600); err != nil { t.Fatal(err) }
+              }
+          }
+          GO
+          go test -mod=readonly -v -count=1 -run '^TestExportProbe$'
+          pdftotext -layout "$RUNNER_TEMP/report.pdf" "$RUNNER_TEMP/report.txt"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+          from xml.etree import ElementTree as ET
+          root = Path(os.environ['RUNNER_TEMP'])
+          text = (root/'report.txt').read_text()
+          print('Poppler text:', repr(text))
+          for marker in ['Case notes', 'Source:', 'Contact:', 'Control label','Agency']:
+              assert marker in text, marker
+          assert 'hidden.example.org' not in text and 'mailto:' not in text
+          fixed = os.environ['GITHUB_REF_NAME'].endswith('-fixed')
+          for visible in ['https://example.org/report', 'ops@example.org', 'https://example.org/archive']:
+              assert (visible in text) == fixed, visible
+          with ZipFile(root/'report.docx') as doc:
+              tree = ET.fromstring(doc.read('word/document.xml'))
+          ns = {'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+          cells = [''.join(t.text or '' for t in cell.findall('.//w:t',ns)) for cell in tree.findall('.//w:tc',ns)]
+          print('DOCX table cells:', cells)
+          assert 'Agency' in cells
+          assert ('https://example.org/archive' in cells) == fixed
+          PY
+      - name: Run the output package test suite
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: go test -mod=readonly -v -count=1 ./internal/agent/component/io
