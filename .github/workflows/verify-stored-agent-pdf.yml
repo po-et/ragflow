@@ -1,0 +1,118 @@
+name: Check visible text in stored Agent Message PDF
+on:
+  push:
+    branches: [verify/agent-pdf-autolinks-fixed]
+permissions:
+  contents: read
+jobs:
+  attachment:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Read the attachment from tenant storage before and after the fix
+        run: |
+          if ! command -v pdftotext; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends poppler-utils
+          fi
+          test -r /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          cat > internal/agent/component/message_pdf_attachment_oracle_test.go <<'GO'
+          // Fork-only acceptance test. Place this file in internal/agent/component on the runner.
+          package component
+
+          import (
+              "bytes"
+              "os/exec"
+              "strings"
+              "testing"
+
+              "ragflow/internal/agent/canvas"
+              "ragflow/internal/storage"
+          )
+
+          func TestMessagePDFAttachmentVisibleAutolinks(t *testing.T) {
+              storageFactory := storage.GetStorageFactory()
+              previous := storageFactory.GetStorage()
+              store := storage.NewMemoryStorage()
+              storageFactory.SetStorage(store)
+              t.Cleanup(func() { storageFactory.SetStorage(previous) })
+
+              const report = "# Incident report\n\n" +
+                  "Reference: <https://example.org/report>\n\n" +
+                  "Contact: <ops@example.org>\n\n" +
+                  "[Support guide](https://example.org/label-only-target)"
+              message, err := New(componentNameMessage, map[string]any{"text": report, "output_format": "pdf"})
+              if err != nil {
+                  t.Fatal(err)
+              }
+              state := canvas.NewCanvasState("run-1", "task-1")
+              state.Sys["tenant_id"] = "tenant-1"
+              ctx := canvas.WithState(t.Context(), state)
+              out, err := message.Invoke(ctx, nil, map[string]any{"stream": false})
+              if err != nil {
+                  t.Fatal(err)
+              }
+              attachment, ok := out["attachment"].(map[string]any)
+              if !ok || attachment["format"] != "pdf" {
+                  t.Fatalf("expected a PDF download descriptor, got %#v", out["attachment"])
+              }
+              docID, _ := attachment["doc_id"].(string)
+              fileName, _ := attachment["file_name"].(string)
+              if docID == "" || !strings.HasSuffix(fileName, ".pdf") {
+                  t.Fatalf("incomplete PDF download descriptor: %#v", attachment)
+              }
+              data, err := store.Get(ctx, "tenant-1-downloads", docID)
+              if err != nil {
+                  t.Fatalf("read stored PDF: %v", err)
+              }
+              if !bytes.HasPrefix(data, []byte("%PDF-")) {
+                  t.Fatalf("stored attachment is not a PDF: %d bytes", len(data))
+              }
+              cmd := exec.CommandContext(ctx, "pdftotext", "-enc", "UTF-8", "-", "-")
+              cmd.Stdin = bytes.NewReader(data)
+              var stderr bytes.Buffer
+              cmd.Stderr = &stderr
+              text, err := cmd.Output()
+              if err != nil {
+                  t.Fatalf("read PDF text with Poppler: %v\n%s", err, stderr.String())
+              }
+              visible := strings.Join(strings.Fields(string(text)), " ")
+              t.Logf("visible attachment text: %q", visible)
+              for _, label := range []string{"Incident report", "Reference:", "Contact:", "Support guide"} {
+                  if !strings.Contains(visible, label) {
+                      t.Fatalf("control text %q missing", label)
+                  }
+              }
+              if strings.Contains(visible, "label-only-target") {
+                  t.Fatal("named Markdown link exposed its destination as visible text")
+              }
+              for _, want := range []string{"https://example.org/report", "ops@example.org"} {
+                  if !strings.Contains(visible, want) {
+                      t.Errorf("missing visible autolink %q", want)
+                  }
+              }
+          }
+          GO
+          writer=internal/agent/component/io/pdf_writer.go
+          git show a18c60ba17a40aab7ee7daae25ff3b41ed5d398d:$writer > "$writer"
+          if go test -mod=readonly -count=1 -v -run '^TestMessagePDFAttachmentVisibleAutolinks$' ./internal/agent/component > "$RUNNER_TEMP/before.log" 2>&1; then
+            cat "$RUNNER_TEMP/before.log"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/before.log"
+          grep -F 'missing visible autolink "https://example.org/report"' "$RUNNER_TEMP/before.log"
+          grep -F 'missing visible autolink "ops@example.org"' "$RUNNER_TEMP/before.log"
+          git show HEAD:$writer > "$writer"
+          go test -mod=readonly -count=1 -v -run '^TestMessagePDFAttachmentVisibleAutolinks$' ./internal/agent/component
