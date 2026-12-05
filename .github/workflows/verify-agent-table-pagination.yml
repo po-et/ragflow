@@ -1,0 +1,36 @@
+name: Verify Agent PDF table pagination
+on:
+  push:
+    branches: [verify/agent-pdf-table-pages-baseline, verify/agent-pdf-table-pages-fixed]
+permissions:
+  contents: read
+jobs:
+  pdf:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Set up fonts and PDF text extraction on the disposable runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-droid-fallback poppler-utils
+          test -r /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          test -r /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf
+      - name: Check Go formatting and exported PDFs
+        id: writer
+        run: |
+          test -z "$(gofmt -l internal/agent/component/io/pdf_writer.go internal/agent/component/io/pdf_writer_test.go)"
+          go test -mod=readonly -v -count=1 ./internal/agent/component/io
+      - name: Check visible words in the Agent attachment recovered from storage
+        if: success() || steps.writer.outcome == 'failure'
+        run: go test -mod=readonly -v -count=1 -run '^TestMessagePDFLongTableRowVisibleOnPages$' ./internal/agent/component
