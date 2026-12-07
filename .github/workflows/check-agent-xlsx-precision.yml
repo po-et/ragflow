@@ -1,0 +1,67 @@
+name: Check Agent workbook identifier round trip
+on:
+  push:
+    branches: [verify/agent-xlsx-precision-base, verify/agent-xlsx-precision-fixed]
+permissions:
+  contents: read
+jobs:
+  workbook:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate the download through the Agent Message component
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("internal/agent/component/message_export_test.go")
+          s = path.read_text()
+          old = r'| K | V |\n|---|---|\n| a | 1 |'
+          new = r'| Order | Amount | Control |\n|---|---|---|\n| 9007199254740992 | 125 | 123456789012345 |\n| 9007199254740993 | 250 | 1000000000000000 |'
+          anchor = '// XLSX workbooks are ZIP archives and start with the PK magic.'
+          assert s.count(old) == s.count(anchor) == 1
+          s = s.replace(old,new).replace('import (','import (\n\t"os"',1)
+          path.write_text(s.replace(anchor,'if err := os.WriteFile(os.Getenv("RUNNER_TEMP")+"/orders.xlsx", blob, 0600); err != nil { t.Fatal(err) }\n\t' + anchor))
+          PY
+          go test -mod=readonly -count=1 -run '^TestMessage_ExportAttachmentXlsx$' -v ./internal/agent/component
+          go test -mod=readonly -count=1 -run 'XLSX' ./internal/agent/component/io
+      - name: Open the delivered file with LibreOffice Calc and compare identifiers
+        run: |
+          if ! command -v libreoffice >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends libreoffice-calc > "$RUNNER_TEMP/calc-install.log"
+          fi
+          libreoffice --version
+          libreoffice -env:UserInstallation=file://"$RUNNER_TEMP"/calc-profile --headless --convert-to fods --outdir "$RUNNER_TEMP" "$RUNNER_TEMP/orders.xlsx"
+          python3 - <<'PY'
+          from decimal import Decimal
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          ns = dict(office="urn:oasis:names:tc:opendocument:xmlns:office:1.0",table="urn:oasis:names:tc:opendocument:xmlns:table:1.0",text="urn:oasis:names:tc:opendocument:xmlns:text:1.0")
+          book = ET.parse(Path(os.environ["RUNNER_TEMP"])/"orders.fods")
+          rows = book.findall(".//table:table/table:table-row", ns)
+          def read(row):
+              result = []
+              for c in row.findall("table:table-cell",ns)[:3]:
+                  k = c.get("{%s}value-type"%ns["office"])
+                  v = c.get("{%s}value"%ns["office"]) if k=="float" else c.findtext("text:p",namespaces=ns)
+                  result.append((k,v))
+              return result
+          headers, a, b = map(read, rows[:3])
+          print("Headers", headers, "first record", a, "second record", b, flush=True)
+          assert [v for k,v in headers]==["Order","Amount","Control"]
+          for actual, expected in [(a[1],125),(b[1],250),(a[2],123456789012345),(b[2],1000000000000000)]:
+              assert actual[0]=="float" and Decimal(actual[1])==expected, (actual,expected)
+          assert (a[0],b[0]) == (("string","9007199254740992"),("string","9007199254740993")), (a[0],b[0])
+          PY
