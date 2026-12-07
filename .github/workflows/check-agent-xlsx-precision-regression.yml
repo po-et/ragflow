@@ -1,0 +1,28 @@
+name: Check exact Agent XLSX candidate
+on:
+  push:
+    branches: [verify/agent-xlsx-precision-regression]
+permissions:
+  contents: read
+jobs:
+  workbook:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8dc3134882b9ac060921a80cd3f7ccee86bf0cdc
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run XLSX export regressions on the exact public candidate
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          git rev-parse HEAD
+          test -z "$(gofmt -l internal/agent/component/io/xlsx_writer.go internal/agent/component/io/xlsx_writer_test.go)"
+          go test -mod=readonly -count=1 -run 'XLSX' -v ./internal/agent/component/io
