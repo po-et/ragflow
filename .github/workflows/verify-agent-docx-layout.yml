@@ -1,0 +1,41 @@
+name: Verify and retain Agent Word report
+on:
+  push:
+    branches: [verify/agent-docx-layout-portable]
+permissions:
+  contents: read
+jobs:
+  report:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Select the exact source and keep the artifact generation fixture
+        run: |
+          cp .github/workflows/layout-oracle.go "$RUNNER_TEMP/"
+          git switch --detach HEAD^
+          git rev-parse HEAD
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate the stored attachment and run the writer and Agent regressions
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          test -z "$(gofmt -l internal/agent/component/io/docx_writer{,_test}.go)"
+          cp "$RUNNER_TEMP/layout-oracle.go" internal/agent/component/word_listing_oracle_test.go
+          go test -mod=readonly -count=1 -v -run 'DOCX|DocsGenerator|DocGenerator|^TestAgentWordListingLayout$' ./internal/agent/component/io ./internal/agent/component
+      - name: Retain the generated DOCX for independent Writer rendering
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-runbook
+          path: ${{ runner.temp }}/runbook.docx
+          if-no-files-found: error
+          retention-days: 5
