@@ -1,0 +1,51 @@
+name: Verify Agent DOCX code layout
+on:
+  push:
+    branches: [verify/agent-docx-layout-base, verify/agent-docx-layout-fixed]
+permissions:
+  contents: read
+jobs:
+  render:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Select the exact source commit
+        run: |
+          cp .github/workflows/layout-oracle.go "$RUNNER_TEMP/"
+          cp .github/workflows/read-layout.py "$RUNNER_TEMP/"
+          git switch --detach HEAD^
+          git rev-parse HEAD
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate the stored Word attachment through the registered Agent component
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          cp "$RUNNER_TEMP/layout-oracle.go" internal/agent/component/word_listing_oracle_test.go
+          go test -mod=readonly -count=1 -run '^TestAgentWordListingLayout$' -v ./internal/agent/component
+      - name: Render the attachment in Writer and verify physical lines on the page
+        run: |
+          if ! command -v libreoffice >/dev/null || ! command -v pdftotext >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends libreoffice-writer poppler-utils > "$RUNNER_TEMP/writer-install.log"
+          fi
+          libreoffice --version
+          libreoffice -env:UserInstallation=file://"$RUNNER_TEMP"/lo-profile --headless --convert-to pdf --outdir "$RUNNER_TEMP" "$RUNNER_TEMP/runbook.docx"
+          pdftotext -layout "$RUNNER_TEMP/runbook.pdf" "$RUNNER_TEMP/runbook.txt"
+          python3 "$RUNNER_TEMP/read-layout.py"
+      - name: Run document writer and Agent regressions
+        if: github.ref_name == 'verify/agent-docx-layout-fixed'
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          test -z "$(gofmt -l internal/agent/component/io/docx_writer{,_test}.go)"
+          go test -mod=readonly -count=1 -v -run 'DOCX|DocsGenerator|DocGenerator' ./internal/agent/component/io ./internal/agent/component
