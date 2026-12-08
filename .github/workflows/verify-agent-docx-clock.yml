@@ -1,0 +1,44 @@
+name: Verify Agent DOCX attachment generation time
+on:
+  push:
+    branches: [verify/agent-docx-clock-base, verify/agent-docx-clock-fixed]
+permissions:
+  contents: read
+jobs:
+  attachment:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Select production source and independent attachment checks
+        run: |
+          cp .github/workflows/clock-attachment.go "$RUNNER_TEMP/"
+          cp .github/workflows/clock-footer.py "$RUNNER_TEMP/"
+          git switch --detach HEAD^
+          git rev-parse HEAD
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate two downloadable DOCX files through the registered Agent component
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          cp "$RUNNER_TEMP/clock-attachment.go" internal/agent/component/clock_attachment_oracle_test.go
+          date -u +%s > "$RUNNER_TEMP/start"
+          go test -mod=readonly -count=1 -run '^TestDocxClockAttachmentOracle$' -v ./internal/agent/component
+          date -u +%s > "$RUNNER_TEMP/finish"
+          python3 "$RUNNER_TEMP/clock-footer.py" "$(cat "$RUNNER_TEMP/start")" "$(cat "$RUNNER_TEMP/finish")"
+      - name: Run DOCX writer and document generator regressions
+        if: github.ref_name == 'verify/agent-docx-clock-fixed'
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          test -z "$(gofmt -l internal/agent/component/io/docx_writer{,_test}.go)"
+          go test -mod=readonly -count=1 -run 'DOCX|Docx|DocsGenerator|DocGenerator' ./internal/agent/component/io ./internal/agent/component
