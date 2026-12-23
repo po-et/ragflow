@@ -1,0 +1,122 @@
+name: Verify rebased DOCX changes independently and together
+on:
+  push:
+    branches: [verify/ragflow-docx-rebased-1223]
+permissions:
+  contents: read
+jobs:
+  docx:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      TZ: Pacific/Honolulu
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: clock
+          ref: 5096449603a5500ed7998bfdd50b17a737c31e8e
+          fetch-depth: 2
+          clean: false
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: layout
+          ref: 6564c7ad6f51c2f2969f2cc90d6243b1364aa0b0
+          fetch-depth: 2
+          clean: false
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: clock/go.mod
+          cache-dependency-path: clock/go.sum
+      - name: Check each public head against the refreshed component and dependencies
+        run: |
+          set -euo pipefail
+          for dir in clock layout; do
+            git -C "$dir" rev-parse HEAD HEAD^
+            test "$(git -C "$dir" rev-parse HEAD^)" = "7767ec4e3bedffd0844e3c2c8e99865fed222f02"
+            (cd "$dir" && go test -mod=readonly -count=1 -v -run 'DOCXWriter_(GenerationTimestamp|MarkdownTables)|DocsGenerator|DocGenerator' ./internal/agent/component/io ./internal/agent/component)
+          done
+      - name: Combine the two PR patches on the runner and exercise the registered DocGenerator
+        run: |
+          set -euo pipefail
+          git -C layout diff HEAD^ HEAD -- internal/agent/component/io > "$RUNNER_TEMP/layout.patch"
+          cd clock
+          git apply --3way --index "$RUNNER_TEMP/layout.patch"
+          git diff --cached --check
+          git write-tree
+          cat > internal/agent/component/clock_and_layout_probe_test.go <<'GO'
+          package component
+          
+          import (
+          	"encoding/json"
+          	"net/url"
+          	"os"
+          	"path/filepath"
+          	"strings"
+          	"testing"
+          
+          	"ragflow/internal/agent/canvas"
+          	"ragflow/internal/storage"
+          )
+          
+          func TestAgentWordListingLayout(t *testing.T) {
+          	factory := storage.GetStorageFactory()
+          	prev := factory.GetStorage()
+          	mem := storage.NewMemoryStorage()
+          	factory.SetStorage(mem)
+          	t.Cleanup(func() { factory.SetStorage(prev) })
+          	state := canvas.NewCanvasState("layout-run", "layout-task")
+          	state.Sys["tenant_id"] = "layout-tenant"
+          	ctx := canvas.WithState(t.Context(), state)
+          	content := strings.Join([]string{
+          		"Runbook example", "",
+          		"```yaml", "pipeline:", "  mode: literal", "", "  label: A & B", "```", "",
+          		"Indented example", "", "    north-route", "    south-route", "",
+          		"Ordinary prose", "continues here.", "",
+          		"End of report",
+          	}, "\r\n")
+          	step, err := New("DocGenerator", map[string]any{
+          		"output_format": "docx", "filename": "runbook", "add_timestamp": true, "content": content,
+          	})
+          	if err != nil { t.Fatal(err) }
+          	out, err := step.Invoke(ctx, nil, map[string]any{})
+          	if err != nil { t.Fatal(err) }
+          	if out["stored"] != true { t.Fatal("missing stored attachment") }
+          	var ticket struct{ ID string `json:"doc_id"`; URL string `json:"url"` }
+          	if err := json.Unmarshal([]byte(out["download"].(string)), &ticket); err != nil { t.Fatal(err) }
+          	link, err := url.ParseRequestURI(ticket.URL)
+          	if err != nil || ticket.ID == "" || link.Path != "/api/v1/agents/attachments/"+ticket.ID+"/download" { t.Fatalf("bad attachment descriptor: %+v", ticket) }
+          	data, err := mem.Get(ctx, "layout-tenant-downloads", ticket.ID)
+          	if err != nil { t.Fatal(err) }
+          	if err := os.WriteFile(filepath.Join(os.Getenv("RUNNER_TEMP"), "runbook.docx"), data, 0600); err != nil { t.Fatal(err) }
+          }
+          GO
+          start=$(date -u +%s)
+          go test -mod=readonly -count=1 -v -run '^(TestAgentWordListingLayout|TestDOCXWriter_GenerationTimestamp|TestDOCXWriter_MarkdownTables)$' ./internal/agent/component ./internal/agent/component/io
+          python3 - "$start" "$(date -u +%s)" <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          from datetime import datetime, timezone
+          import os, sys, re, xml.etree.ElementTree as ET
+          w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+          r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+          with ZipFile(Path(os.environ["RUNNER_TEMP"]) / "runbook.docx") as z:
+              d = ET.fromstring(z.read("word/document.xml"))
+              ref = d.find(f".//{w}sectPr/{w}footerReference").attrib[r+"id"]
+              target = next(e.attrib['Target'] for e in ET.fromstring(z.read('word/_rels/document.xml.rels')) if e.attrib['Id']==ref)
+              footer = ET.fromstring(z.read('word/'+target))
+              ts = [e.text for e in footer.iter(w+'t') if e.text and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",e.text)]
+              rows = ["".join(("\n" if e.tag==w+"br" else e.text or "") for e in p.iter() if e.tag in (w+"t",w+"br")) for p in d.iter(w+"p")]
+              print("DOCX paragraphs", repr(rows), flush=True)
+              print("DOCX timestamp", ts, "UTC bounds",sys.argv[1:],flush=True)
+              assert len(ts)==1 and int(sys.argv[1]) <= datetime.fromisoformat(ts[0].replace("Z","+00:00")).timestamp() <= int(sys.argv[2])
+              assert len(list(d.iter(w+"br"))) >= 6
+              assert "```yaml\npipeline:\n  mode: literal\n\n  label: A & B\n```" in rows
+              assert "north-route\nsouth-route" in rows
+              assert "Runbook example" in rows and "End of report" in rows
+              print("DOCX verified same stored file: UTC time, YAML blank line, indentation, escaped ampersand, listing breaks")
+          PY
