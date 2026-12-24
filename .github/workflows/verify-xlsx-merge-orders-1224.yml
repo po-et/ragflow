@@ -1,0 +1,133 @@
+name: Verify independent and combined XLSX fixes
+on:
+  push:
+    branches: [verify/xlsx-merge-orders-1224]
+permissions:
+  contents: read
+jobs:
+  checks:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: ids
+          fetch-depth: 4
+          clean: false
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: positions
+          ref: 1c96ddffd6c0215d6b38d8e99e82ff27985d22d6
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: infiniflow/ragflow
+          ref: b37e4bbaa1f662820e257ed7a7ea768ec2e20af1
+          path: together
+          clean: false
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ids/go.mod
+          cache: false
+      - name: Check isolated precision commit and all XLSX tests
+        working-directory: ids
+        run: |
+          set -euo pipefail
+          git switch --detach HEAD^
+          test "$(git rev-parse HEAD)" = "90db46959faa3f40f45ac57ce9f3f83bd0f5a3cf"
+          test "$(git rev-parse HEAD^)" = "f7585215e386f20adb37f36a0c85bea801839318"
+          git rev-parse HEAD HEAD^
+          test -z "$(gofmt -l internal/agent/component/io/xlsx*.go)"
+          go test -mod=readonly -count=1 -v -run '^TestWriteXLSX' ./internal/agent/component/io | tee "$RUNNER_TEMP/precision.log"
+          grep -q '^--- PASS: TestWriteXLSX_LongIntegerPrecision' "$RUNNER_TEMP/precision.log"
+      - name: Apply both complete diffs on main in each order and compare trees
+        working-directory: together
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git -C ../ids diff --full-index a599bfbc7b17b48aa914ba4c7310dbdeb6c4e1b1 HEAD > "$RUNNER_TEMP/ids.patch"
+          git -C ../positions diff --full-index 39de6861ed69091dd0d937f1852afa3324a53cb2 HEAD > "$RUNNER_TEMP/positions.patch"
+          for order in ids positions; do
+            export GIT_INDEX_FILE="$RUNNER_TEMP/$order.index"
+            git read-tree HEAD
+            second=ids
+            if [ "$order" = ids ]; then second=positions; fi
+            git apply --cached "$RUNNER_TEMP/$order.patch"
+            git apply --cached "$RUNNER_TEMP/$second.patch"
+            test "$(git write-tree)" = "325ef1be66b1c6b9988ec21a4ef3a54f5f0a9c1d"
+            echo "first=$order combined tree=$(git write-tree)"
+          done
+          unset GIT_INDEX_FILE
+          git apply --index "$RUNNER_TEMP/positions.patch"
+          git apply --index "$RUNNER_TEMP/ids.patch"
+          test "$(git write-tree)" = "325ef1be66b1c6b9988ec21a4ef3a54f5f0a9c1d"
+          git diff --cached --check
+          git diff --exit-code
+          go test -mod=readonly -count=1 -v -run '^TestWriteXLSX' ./internal/agent/component/io | tee "$RUNNER_TEMP/together.log"
+          grep -q '^--- PASS: TestWriteXLSX_LongIntegerPrecision' "$RUNNER_TEMP/together.log"
+          grep -q '^--- PASS: TestWriteXLSX_PreservesColumnPositions' "$RUNNER_TEMP/together.log"
+      - name: Preserve adjacent order IDs and numeric amounts in a single stored Message attachment
+        working-directory: together
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          from pathlib import Path
+          p = Path('internal/agent/component/message_export_test.go')
+          s = p.read_text()
+          old = r'| K | V |\n|---|---|\n| a | 1 |'
+          table = r'| Invoice | Part | Amount |\n|---|---|---|\n| INV-1 | Cable | 250 |\n| 9007199254740992 | USB-A\\|USB-C | 125 |\n| 9007199254740993 | | 95 |\n| INV-4 | A\\|B\\|C | 350 |\n| INV-5 | path\\folder | 50 |'
+          anchor = '// XLSX workbooks are ZIP archives and start with the PK magic.'
+          assert s.count(old) == s.count(anchor) == 1 and '"os"' not in s
+          s = s.replace(old,table).replace('import (','import (\n\t"os"',1)
+          s = s.replace(anchor, 'if err := os.WriteFile(os.Getenv("RUNNER_TEMP")+"/invoice.xlsx", blob, 0600); err != nil { t.Fatal(err) }\n\t'+anchor)
+          p.write_text(s)
+          PY
+          go test -mod=readonly -count=1 -v -run '^TestMessage_ExportAttachmentXlsx$' ./internal/agent/component | tee "$RUNNER_TEMP/attachment.log"
+          grep -q '^--- PASS: TestMessage_ExportAttachmentXlsx' "$RUNNER_TEMP/attachment.log"
+          python3 -B - <<'PY'
+          from xml.etree import ElementTree as ET
+          from zipfile import ZipFile
+          import os
+          def workbook_cells(path):
+              ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+              with ZipFile(path) as z:
+                  worksheets = [item for item in z.namelist() if item.startswith("xl/worksheets/sheet") and item.endswith(".xml")]
+                  assert len(worksheets) == 1, worksheets
+                  shared = []
+                  if "xl/sharedStrings.xml" in z.namelist():
+                      strings = ET.fromstring(z.read("xl/sharedStrings.xml"))
+                      for item in strings.findall("s:si", ns):
+                          shared.append("".join(t.text or "" for t in item.findall(".//s:t", ns)))
+                  cells = {}
+                  for c in ET.fromstring(z.read(worksheets[0])).findall(".//s:c", ns):
+                      text = c.findtext("s:v", default="", namespaces=ns)
+                      kind = c.get("t", "n")
+                      if kind == "s":
+                          text = shared[int(text)]
+                      if kind == "inlineStr":
+                          text = "".join(t.text or "" for t in c.findall(".//s:t", ns))
+                      cells[c.attrib["r"]] = [kind, text]
+                  return cells
+          cells = workbook_cells(os.environ["RUNNER_TEMP"]+"/invoice.xlsx")
+          for i in range(1,7):
+              print("ROW",i,{k:v for k,v in cells.items() if k[1:]==str(i)})
+          assert cells['C1'][1]=='Amount'
+          assert cells['A3']==['s','9007199254740992'] and cells['A4']==['s','9007199254740993']
+          assert cells['B3'][1]=='USB-A|USB-C' and not cells['B4'][1]
+          assert cells['B5'][1]=='A|B|C'
+          for i,amt in enumerate(['250','125','95','350','50'],start=2):
+              assert cells['C'+str(i)]==['n',amt]
+              assert not cells.get('D'+str(i),['',''])[1]
+          print('Two separate long identifiers, five numeric amounts in column C')
+          PY
