@@ -1,0 +1,54 @@
+name: Check Agent Message XLSX table detection
+on:
+  push:
+    branches: ['verify/agent-tables-1231-*']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/agent-export-check.py "$RUNNER_TEMP/check.py"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "ad2f636781bc6ff1f794b62d1cbce84ab6e2d473"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the regression on the unchanged writer and the candidate
+        run: |
+          set -euo pipefail
+          src=internal/agent/component/io/xlsx_writer.go
+          test -z "$(gofmt -l "$src" "${src%.go}_test.go")"
+          git show HEAD^:"$src" > "$RUNNER_TEMP/stock.go"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/$src" "$RUNNER_TEMP/stock.go" > "$RUNNER_TEMP/prior.json"
+          rc=0
+          go test -mod=readonly -overlay="$RUNNER_TEMP/prior.json" -v -count=1 -run 'TestWriteXLSX_(TitleBetweenAdjacentTables|UnframedTextStaysInDataSheet)' ./internal/agent/component/io > "$RUNNER_TEMP/old.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/old.log"
+          test "$rc" = 1
+          grep -Fq -- '--- FAIL: TestWriteXLSX_TitleBetweenAdjacentTables' "$RUNNER_TEMP/old.log"
+          grep -Fq -- '--- FAIL: TestWriteXLSX_UnframedTextStaysInDataSheet' "$RUNNER_TEMP/old.log"
+          go test -mod=readonly -count=1 -v ./internal/agent/component/io | tee "$RUNNER_TEMP/writer.log"
+          grep -Fq -- '--- PASS: TestWriteXLSX_CellsStayInTheirColumn' "$RUNNER_TEMP/writer.log"
+          go vet -mod=readonly ./internal/agent/component/io
+      - name: Exercise the registered Message and inspect stored worksheets
+        run: |
+          set -euo pipefail
+          python3 -B "$RUNNER_TEMP/check.py" stage
+          go test -mod=readonly -overlay="$RUNNER_TEMP/message.json" -c -o "$RUNNER_TEMP/exercise" ./internal/agent/component
+          cd internal/agent/component
+          python3 -B "$RUNNER_TEMP/check.py" fixed
+          git diff --exit-code
