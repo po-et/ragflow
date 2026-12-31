@@ -1,0 +1,59 @@
+name: Validate RAGFlow 23223 pdf
+on:
+  push:
+    branches: ['verify/rag-31-pdf']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 5
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/receipt-tall.go "$RUNNER_TEMP/tall.go"
+          cp .github/receipt-normal.go "$RUNNER_TEMP/normal.go"
+          cp .github/receipt-count.go "$RUNNER_TEMP/count.go"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "d24c7d1d453854cd7848b064dbfa6b26e1de961e"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the change on the writer and rendered pages
+        run: |
+          set -euo pipefail
+          src=internal/agent/component/io/pdf_writer.go
+          if ! command -v pdftotext; then sudo apt-get update -qq && sudo apt-get install -y poppler-utils; fi
+          test -z "$(gofmt -l "$src")"
+          git show HEAD^:"$src" > "$RUNNER_TEMP/before.go"
+          go run "$RUNNER_TEMP/count.go" -- "$RUNNER_TEMP/before.go" | grep ' drawPDFTable '
+          LIMIT_FUNCTIONS=drawPDFTable,pdfTableNeedsPage,pdfTableCellWidths,wrapPDFTableRow,drawPDFTableSegment go run "$RUNNER_TEMP/count.go" -- "$src"
+          git show HEAD^^:"$src" > "$RUNNER_TEMP/stock.go"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/$src" "$RUNNER_TEMP/stock.go" > "$RUNNER_TEMP/old.json"
+          rc=0
+          go test -mod=readonly -overlay="$RUNNER_TEMP/old.json" -count=1 -run '^TestWritePDF_PaginatesTallTableRow$' ./internal/agent/component/io | tee "$RUNNER_TEMP/old.log" || rc=$?
+          test "$rc" = 1
+          grep -F -- '--- FAIL: TestWritePDF_PaginatesTallTableRow' "$RUNNER_TEMP/old.log"
+          go test -mod=readonly -count=1 -v ./internal/agent/component/io | tee "$RUNNER_TEMP/pkg.log"
+          grep -F -- '--- PASS: TestWritePDF_PaginatesTallTableRow' "$RUNNER_TEMP/pkg.log"
+          go vet -mod=readonly ./internal/agent/component/io
+          git diff --exit-code
+      - name: Verify stored pages through Message and a row that fits a fresh page
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/tall.go" internal/agent/component/accept_tall_test.go
+          cp "$RUNNER_TEMP/normal.go" internal/agent/component/io/accept_normal_test.go
+          go test -mod=readonly -count=1 -v -run '^Test(MessagePDFLongTableRowVisibleOnPages|PDFKeepsFittingRowIntact)$' ./internal/agent/component ./internal/agent/component/io | tee "$RUNNER_TEMP/msg.log"
+          grep -F -- '--- PASS: TestMessagePDFLongTableRowVisibleOnPages' "$RUNNER_TEMP/msg.log"
+          grep -F -- '--- PASS: TestPDFKeepsFittingRowIntact' "$RUNNER_TEMP/msg.log"
