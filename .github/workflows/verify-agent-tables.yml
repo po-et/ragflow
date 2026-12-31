@@ -1,0 +1,38 @@
+name: Check Agent Message XLSX table detection
+on:
+  push:
+    branches: ['verify/agent-tables-1231-*']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/agent-export-check.py "$RUNNER_TEMP/check.py"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "c0fb2423b93d083584205ec1431b1c848c338dc5"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Exercise the registered Message and inspect stored worksheets
+        run: |
+          set -euo pipefail
+          python3 -B "$RUNNER_TEMP/check.py" stage
+          go test -mod=readonly -overlay="$RUNNER_TEMP/message.json" -c -o "$RUNNER_TEMP/exercise" ./internal/agent/component
+          cd internal/agent/component
+          python3 -B "$RUNNER_TEMP/check.py" base
+          git diff --exit-code
