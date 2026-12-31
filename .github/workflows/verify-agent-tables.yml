@@ -1,0 +1,62 @@
+name: Check Agent Message XLSX table detection
+on:
+  push:
+    branches: ['verify/agent-tables-1231-*']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/agent-export-check.py "$RUNNER_TEMP/check.py"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "c0fb2423b93d083584205ec1431b1c848c338dc5"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the regression on the unchanged writer and the candidate
+        run: |
+          set -euo pipefail
+          src=internal/agent/component/io/xlsx_writer.go
+          test -z "$(gofmt -l "$src" "${src%.go}_test.go")"
+          git rev-parse HEAD
+          go test -mod=readonly -count=1 -v ./internal/agent/component/io | tee "$RUNNER_TEMP/writer.log"
+          grep -Fq -- '--- PASS: TestWriteXLSX_TitleBetweenAdjacentTables' "$RUNNER_TEMP/writer.log"
+          grep -Fq -- '--- PASS: TestWriteXLSX_CellsStayInTheirColumn' "$RUNNER_TEMP/writer.log"
+          go vet -mod=readonly ./internal/agent/component/io
+      - name: Count actual tables with the Goldmark GFM extension
+        run: |
+          python3 -B "$RUNNER_TEMP/check.py" stage
+          cat > "$RUNNER_TEMP/reference.go" <<'GO'
+          package main
+          import("bytes";"fmt";"os";"github.com/yuin/goldmark";"github.com/yuin/goldmark/extension")
+          func main(){
+          md,e:=os.ReadFile(os.Getenv("RUNNER_TEMP")+"/report.md");if e!=nil {panic(e)}
+          var buf bytes.Buffer
+          if e=goldmark.New(goldmark.WithExtensions(extension.Table)).Convert(md,&buf);e!=nil{panic(e)}
+          fmt.Println(buf.String())
+          n:=bytes.Count(buf.Bytes(),[]byte("<table>"));fmt.Println("GFM_TABLES",n);if n!=4 {panic(n)}
+          }
+          GO
+          go run -mod=readonly "$RUNNER_TEMP/reference.go"
+      - name: Invoke Message and read the stored XLSX by document ID
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -overlay="$RUNNER_TEMP/message.json" -count=1 -run '^TestMessage_ExportAttachmentXlsx$' -v ./internal/agent/component | tee "$RUNNER_TEMP/test.log"
+          grep -q '^--- PASS: TestMessage_ExportAttachmentXlsx' "$RUNNER_TEMP/test.log"
+          python3 -B "$RUNNER_TEMP/check.py" fixed
+          git diff --exit-code
