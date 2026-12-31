@@ -1,0 +1,50 @@
+name: Validate RAGFlow 24555 combined
+on:
+  push:
+    branches: ['verify/rag-31-combined']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 5
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/receipt-ids.go "$RUNNER_TEMP/ids.go"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "1c3b4a7478c4ae63406d2f484f1966426bcf81aa"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Select generated PR integration revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: infiniflow/ragflow
+          ref: 229eeddab36b4107d1039b587d79795dc705870c
+          path: integration
+          fetch-depth: 2
+          clean: false
+          persist-credentials: false
+      - name: Verify combined integer precision and optional-pipe rows
+        working-directory: integration
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^1 HEAD^2 'HEAD^{tree}'
+          test "$(git rev-parse 'HEAD^{tree}')" = "712174e14ddfe70ad42aded1ceb91b8929f4c66a"
+          test "$(git rev-parse HEAD^1)" = "d8a33069c8102ae4b33b2cbd22583982279fdd42"
+          test "$(git rev-parse HEAD^2)" = "1c3b4a7478c4ae63406d2f484f1966426bcf81aa"
+          cp "$RUNNER_TEMP/ids.go" internal/agent/component/io/receipt_integration_test.go
+          go test -mod=readonly -count=1 -v -run '^TestWriteXLSX' ./internal/agent/component/io | tee "$RUNNER_TEMP/merge.log"
+          for name in LongIntegerPrecision CellsStayInTheirColumn CombinedCaptionPrecision; do grep -F -- "--- PASS: TestWriteXLSX_$name" "$RUNNER_TEMP/merge.log"; done
