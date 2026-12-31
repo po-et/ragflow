@@ -1,0 +1,65 @@
+name: Validate RAGFlow 23363 word
+on:
+  push:
+    branches: ['verify/rag-31-word']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 5
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/receipt-listing.go "$RUNNER_TEMP/listing.go"
+          cp .github/receipt-check.py "$RUNNER_TEMP/check.py"
+          cp .github/receipt-count.go "$RUNNER_TEMP/count.go"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "a0aefbe41a94327fc528d0fae03858cb7cdead08"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compare branch counts and confirm the regression on the target implementation
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-droid-fallback poppler-utils
+          src=internal/agent/component/io/docx_writer.go
+          tmpl=internal/agent/component/io/templates/document.xml.tmpl
+          test -z "$(gofmt -l "$src" "${src%.go}_test.go")"
+          test "$(git rev-parse HEAD^^)" = "7767ec4e3bedffd0844e3c2c8e99865fed222f02"
+          git show HEAD^:"$src" > "$RUNNER_TEMP/before.go"
+          git show HEAD^:"${src%.go}_test.go" > "$RUNNER_TEMP/before_test.go"
+          go run "$RUNNER_TEMP/count.go" -- "$RUNNER_TEMP/before.go" "$RUNNER_TEMP/before_test.go" | grep -E ' (docxChildBlocks|TestDOCXWriter_MarkdownTables) '
+          LIMIT_FUNCTIONS=docxChildBlocks,docxListBlocks,docxCodeBlocks,TestDOCXWriter_CodeBlockLineBreaks,docxFencedBlocks,docxTestDocument,docxParagraphLines go run "$RUNNER_TEMP/count.go" -- "$src" "${src%.go}_test.go" | tee "$RUNNER_TEMP/cc.log"
+          awk '$3=="TestDOCXWriter_MarkdownTables" && $4<=25 {ok=1} END{exit !ok}' "$RUNNER_TEMP/cc.log"
+          git show HEAD^^:"$src" > "$src"
+          git show HEAD^^:"$tmpl" > "$tmpl"
+          rc=0
+          go test -mod=readonly -count=1 -v -run '^TestDOCXWriter_CodeBlockLineBreaks$' ./internal/agent/component/io | tee "$RUNNER_TEMP/before.log" || rc=$?
+          test "$rc" = 1
+          grep -F -- '--- FAIL: TestDOCXWriter_CodeBlockLineBreaks' "$RUNNER_TEMP/before.log"
+          git show HEAD:"$src" > "$src"
+          git show HEAD:"$tmpl" > "$tmpl"
+          git diff --exit-code
+          go test -mod=readonly -count=1 -v ./internal/agent/component/io | tee "$RUNNER_TEMP/after.log"
+          grep -F -- '--- PASS: TestDOCXWriter_CodeBlockLineBreaks' "$RUNNER_TEMP/after.log"
+          go vet -mod=readonly ./internal/agent/component/io
+      - name: Verify a stored Word attachment from DocGenerator
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/listing.go" internal/agent/component/word_listing_oracle_test.go
+          go test -mod=readonly -count=1 -v -run '^TestAgentWordListingLayout$' ./internal/agent/component | tee "$RUNNER_TEMP/word.log"
+          grep -F -- '--- PASS: TestAgentWordListingLayout' "$RUNNER_TEMP/word.log"
+          python3 -B "$RUNNER_TEMP/check.py"
