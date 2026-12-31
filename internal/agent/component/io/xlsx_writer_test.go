@@ -285,6 +285,31 @@ func TestWriteXLSX_CellsStayInTheirColumn(t *testing.T) {
 			want:    [][]string{{"SKU", "Amount"}, {"A", "8"}, {"```B```", "17"}, {"C", "19"}},
 		},
 		{
+			name:    "blockquote ends the table",
+			content: "| SKU | Amount |\n| --- | --- |\n| A | 100 |\n> Note | not a record\n",
+			want:    [][]string{{"SKU", "Amount"}, {"A", "100"}},
+		},
+		{
+			name:    "list ends the table but negative numbers do not",
+			content: "Delta | Price\n--- | ---\n-2 | 10\n- Note | not a record\n",
+			want:    [][]string{{"Delta", "Price"}, {"-2", "10"}},
+		},
+		{
+			name:    "short row without a pipe",
+			content: "SKU | Amount\n--- | ---\nA | 1\nB\nC | 3\nD | 4\n",
+			want:    [][]string{{"SKU", "Amount"}, {"A", "1"}, {"B"}, {"C", "3"}, {"D", "4"}},
+		},
+		{
+			name:    "indented marker before a real table",
+			content: "    ~~~\n\nSKU | Amount\n--- | ---\nQ | 73\n",
+			want:    [][]string{{"SKU", "Amount"}, {"Q", "73"}},
+		},
+		{
+			name:    "separator immediately after the table",
+			content: "SKU | Amount\n--- | ---\nQ | 73\n---\n",
+			want:    [][]string{{"SKU", "Amount"}, {"Q", "73"}},
+		},
+		{
 			name:    "row of dashes is data",
 			content: "| A | B |\n|-|:-:|\n| - | - |\n| 1 | 2 |\n",
 			want:    [][]string{{"A", "B"}, {"-", "-"}, {"1", "2"}},
@@ -364,6 +389,7 @@ func TestWriteXLSX_UnframedTextStaysInDataSheet(t *testing.T) {
 		"SKU | Amount\n--- | --- | ---\nB | 125",
 		"SKU | Name | Amount\n--- |  | ---\nB | C | 125",
 		"~~~use `text`\nSKU | Amount\n--- | ---\nB | 125\n~~~",
+		"```\n    ```\nSKU | Amount\n--- | ---\nA | 999\n```",
 		"```text\nSKU | Amount\n--- | ---\nB | 125\n```",
 	} {
 		f := openXLSX(t, content)
