@@ -1,0 +1,52 @@
+name: Check Agent Message XLSX table detection
+on:
+  push:
+    branches: ['verify/agent-tables-1231-*']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/agent-export-check.py "$RUNNER_TEMP/check.py"
+          cp .github/guard.go "$RUNNER_TEMP/guard.go"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "ea6414171a0c69f81381c63cd58e7305129cbef6"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the regression on the unchanged writer and the candidate
+        run: |
+          set -euo pipefail
+          src=internal/agent/component/io/xlsx_writer.go
+          test -z "$(gofmt -l "$src" "${src%.go}_test.go")"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/$src" "$RUNNER_TEMP/guard.go" > "$RUNNER_TEMP/guard.json"
+          rc=0
+          go test -mod=readonly -overlay="$RUNNER_TEMP/guard.json" -run '^TestWriteXLSX_CellsStayInTheirColumn$/^data_label_before' -count=1 -v ./internal/agent/component/io | tee "$RUNNER_TEMP/counter.log" || rc=$?
+          test "$rc" = 1
+          grep -Fq -- '--- FAIL: TestWriteXLSX_CellsStayInTheirColumn/data_label_before' "$RUNNER_TEMP/counter.log"
+          go test -mod=readonly -count=1 -v ./internal/agent/component/io | tee "$RUNNER_TEMP/writer.log"
+          grep -Fq -- '--- PASS: TestWriteXLSX_CellsStayInTheirColumn' "$RUNNER_TEMP/writer.log"
+          go vet -mod=readonly ./internal/agent/component/io
+      - name: Exercise the registered Message and inspect stored worksheets
+        run: |
+          set -euo pipefail
+          python3 -B "$RUNNER_TEMP/check.py" stage
+          go test -mod=readonly -overlay="$RUNNER_TEMP/message.json" -c -o "$RUNNER_TEMP/exercise" ./internal/agent/component
+          cd internal/agent/component
+          python3 -B "$RUNNER_TEMP/check.py" fixed
+          git diff --exit-code
