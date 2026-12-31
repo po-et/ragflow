@@ -1,0 +1,43 @@
+name: Validate RAGFlow 23360 stamp
+on:
+  push:
+    branches: ['verify/rag-31-stamp']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 5
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "5096449603a5500ed7998bfdd50b17a737c31e8e"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the timestamp regression on the PR base writer
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "7767ec4e3bedffd0844e3c2c8e99865fed222f02"
+          git show HEAD^:internal/agent/component/io/docx_writer.go > internal/agent/component/io/docx_writer.go
+          git diff --name-only
+          rc=0
+          go test -mod=readonly -count=1 -run '^TestDOCXWriter_GenerationTimestamp$' ./internal/agent/component/io | tee "$RUNNER_TEMP/red.log" || rc=$?
+          test "$rc" = 1
+          grep -F -- '--- FAIL: TestDOCXWriter_GenerationTimestamp' "$RUNNER_TEMP/red.log"
+          grep '2026-06-03' "$RUNNER_TEMP/red.log"
+          git show HEAD:internal/agent/component/io/docx_writer.go > internal/agent/component/io/docx_writer.go
+          git diff --exit-code
