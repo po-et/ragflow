@@ -1,0 +1,54 @@
+name: Validate RAGFlow 24555 xlsx
+on:
+  push:
+    branches: ['verify/rag-31-xlsx']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 5
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/receipt-check.py "$RUNNER_TEMP/check.py"
+          cp .github/receipt-count.go "$RUNNER_TEMP/count.go"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "1c3b4a7478c4ae63406d2f484f1966426bcf81aa"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check complexity, regression and writer tests
+        run: |
+          set -euo pipefail
+          src=internal/agent/component/io/xlsx_writer.go
+          test -z "$(gofmt -l "$src" "${src%.go}_test.go")"
+          git show HEAD^:"$src" > "$RUNNER_TEMP/before.go"
+          go run "$RUNNER_TEMP/count.go" -- "$RUNNER_TEMP/before.go" | grep ' parseMarkdownTables '
+          LIMIT_FUNCTIONS=parseMarkdownTables,markXLSXTableRows,xlsxTableRows,makeXLSXTable,xlsxTitleCandidate,startsXLSXTable go run "$RUNNER_TEMP/count.go" -- "$src"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/$src" "$RUNNER_TEMP/before.go" > "$RUNNER_TEMP/old.json"
+          rc=0
+          go test -mod=readonly -overlay="$RUNNER_TEMP/old.json" -count=1 -run '^TestWriteXLSX_CellsStayInTheirColumn$/^caption-like_header' ./internal/agent/component/io | tee "$RUNNER_TEMP/old.log" || rc=$?
+          test "$rc" = 1
+          grep -F -- '--- FAIL: TestWriteXLSX_CellsStayInTheirColumn/caption-like_header' "$RUNNER_TEMP/old.log"
+          go test -mod=readonly -count=1 -v ./internal/agent/component/io | tee "$RUNNER_TEMP/pkg.log"
+          grep -F -- '--- PASS: TestWriteXLSX_CellsStayInTheirColumn/caption-like_header' "$RUNNER_TEMP/pkg.log"
+          go vet -mod=readonly ./internal/agent/component/io
+          git diff --exit-code
+      - name: Confirm the stored workbook retains both rows in single and multi-sheet exports
+        run: |
+          python3 -B "$RUNNER_TEMP/check.py" stage
+          go test -mod=readonly -overlay="$RUNNER_TEMP/message.json" -c -o "$RUNNER_TEMP/exercise" ./internal/agent/component
+          cd internal/agent/component
+          python3 -B "$RUNNER_TEMP/check.py" fixed
