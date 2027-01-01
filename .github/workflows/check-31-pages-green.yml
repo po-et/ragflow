@@ -1,0 +1,83 @@
+name: Validate RAGFlow DOCX pages-green
+on:
+  push:
+    branches: ['verify/docx-0101-pages-green']
+permissions:
+  contents: read
+jobs:
+  export:
+    if: github.repository == 'po-et/ragflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 5
+          clean: false
+          persist-credentials: false
+      - name: Select source without harness
+        run: |
+          cp .github/receipt-convert.go "$RUNNER_TEMP/convert.go"
+          cp .github/receipt-verify.py "$RUNNER_TEMP/verify.py"
+          cp .github/receipt-count.go "$RUNNER_TEMP/count.go"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "8d836efd48f0f3ef6a55a0a0575326ed86081f0b"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install the fonts and Poppler on the disposable runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-droid-fallback poppler-utils
+      - name: Verify the regression before and after the XML writer change
+        run: |
+          set -euo pipefail
+          src=internal/agent/component/io/docx_writer.go
+          git diff --check HEAD^ HEAD
+          test -z "$(gofmt -l "$src" "${src%.go}_test.go")"
+          git show HEAD^:"$src" > "$RUNNER_TEMP/original.go"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/$src" "$RUNNER_TEMP/original.go" > "$RUNNER_TEMP/original.json"
+          rc=0
+          go test -mod=readonly -count=1 -overlay="$RUNNER_TEMP/original.json" -v -run '^TestDOCXWriter_XMLEscape a generated multi-page PDF to text and retrieve DOCX attachments
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/convert.go" internal/agent/component/pdf_word_oracle_test.go
+          go test -mod=readonly -count=1 -v -run '^TestAgentWordFromPDF$' ./internal/agent/component | tee "$RUNNER_TEMP/capture.log"
+          grep -F -- '--- PASS: TestAgentWordFromPDF' "$RUNNER_TEMP/capture.log"
+          python3 -B "$RUNNER_TEMP/verify.py" candidate
+ ./internal/agent/component/io | tee "$RUNNER_TEMP/old.log" || rc=$?
+          test "$rc" = 1
+          grep -F -- '--- FAIL: TestDOCXWriter_XMLEscape' "$RUNNER_TEMP/old.log"
+          grep -iE 'illegal character|invalid character' "$RUNNER_TEMP/old.log"
+          go test -mod=readonly -count=1 -v ./internal/agent/component/io | tee "$RUNNER_TEMP/now.log"
+          grep -F -- '--- PASS: TestDOCXWriter_XMLEscape' "$RUNNER_TEMP/now.log"
+          go vet -mod=readonly ./internal/agent/component/io
+          LIMIT_FUNCTIONS=escapeDOCXText,TestDOCXWriter_XMLEscape go run "$RUNNER_TEMP/count.go" -- "$src" "${src%.go}_test.go"
+          git diff --exit-code
+      - name: Convert a generated multi-page PDF to text and retrieve DOCX attachments
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/convert.go" internal/agent/component/pdf_word_oracle_test.go
+          go test -mod=readonly -count=1 -v -run '^TestAgentWordFromPDF$' ./internal/agent/component | tee "$RUNNER_TEMP/capture.log"
+          grep -F -- '--- PASS: TestAgentWordFromPDF' "$RUNNER_TEMP/capture.log"
+          python3 -B "$RUNNER_TEMP/verify.py" base
+      - name: Open and read the attachment in headless LibreOffice Writer
+        run: |
+          set -euo pipefail
+          if ! command -v libreoffice >/dev/null; then
+            sudo apt-get install -y --no-install-recommends libreoffice-writer > "$RUNNER_TEMP/lo-install.log"
+          fi
+          cd "$RUNNER_TEMP"
+          libreoffice --version
+          libreoffice -env:UserInstallation="file://$RUNNER_TEMP/lo-verification" --headless --convert-to 'txt:Text (encoded):UTF8' pages.docx
+          python3 -B - <<'PY'
+          from pathlib import Path
+          t = Path('pages.txt').read_text(encoding="utf-8-sig")
+          print('WRITER_READ', t.count('Receipt summary'), 'InvoiceStart' in t, 'InvoiceEnd' in t)
+          assert t.index('InvoiceStart') < t.index('InvoiceEnd') and t.count('Receipt summary') == 130
+          PY
